@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Tuple
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 
-from flask import Flask, render_template, request
+from flask import Flask, jsonify, make_response, render_template, request, send_file
 import cv2
 import numpy as np
 from ultralytics import YOLO
@@ -182,6 +182,74 @@ def process_image(image_path: str, output_path: str) -> Tuple[int, float, float,
     return len(boxes), avg_conf, max_conf, confidences
 
 
+def process_image_for_api(image_path: str) -> Dict[str, Any]:
+    model = get_model()
+    image = cv2.imread(image_path)
+    if image is None:
+        raise ValueError("??????")
+
+    results = model.predict(
+        image_path,
+        conf=0.25,
+        imgsz=256,
+        verbose=False,
+        iou=0.45,
+        device="cpu",
+        show_labels=True,
+        show_conf=True,
+    )
+    result = results[0]
+
+    if result.boxes is None or len(result.boxes) == 0:
+        boxes = []
+        confidences = []
+    else:
+        boxes = result.boxes.xyxy.cpu().numpy().tolist()
+        confidences = result.boxes.conf.cpu().numpy().tolist()
+
+    h, w = image.shape[:2]
+    points = []
+    for (x1, y1, x2, y2), conf in zip(boxes, confidences):
+        cx, cy = float((x1 + x2) / 2.0), float((y1 + y2) / 2.0)
+        points.append(
+            {
+                "x": cx,
+                "y": cy,
+                "nx": float(np.clip(cx / max(w, 1), 0.0, 1.0)),
+                "ny": float(np.clip(cy / max(h, 1), 0.0, 1.0)),
+                "conf": float(conf),
+            }
+        )
+
+    avg_conf = float(np.mean(confidences)) if confidences else 0.0
+    max_conf = float(np.max(confidences)) if confidences else 0.0
+
+    api_result_dir = os.path.join(RESULT_DIR, "api")
+    os.makedirs(api_result_dir, exist_ok=True)
+    result_name = f"api_{uuid.uuid4().hex[:10]}.jpg"
+    result_path = os.path.join(api_result_dir, result_name)
+    output_img = draw_detections_and_path(image, boxes, confidences)
+    cv2.imwrite(result_path, output_img)
+
+    return {
+        "detections": len(boxes),
+        "avg_conf": avg_conf,
+        "max_conf": max_conf,
+        "image_width": w,
+        "image_height": h,
+        "points": points,
+        "result_image_url": f"/static/results/api/{result_name}",
+    }
+
+
+def _cors_json(payload: Dict[str, Any], status: int = 200):
+    resp = make_response(jsonify(payload), status)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return resp
+
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 
@@ -254,6 +322,40 @@ def index():
         )
 
     return render_template("index.html")
+
+
+@app.route("/api/detect", methods=["POST", "OPTIONS"])
+def api_detect():
+    ensure_dirs()
+    if request.method == "OPTIONS":
+        return _cors_json({"ok": True}, 204)
+
+    file = request.files.get("image")
+    if not file or not file.filename:
+        return _cors_json({"ok": False, "error": "???????(image)"}, 400)
+
+    if not allowed_file(file.filename):
+        return _cors_json({"ok": False, "error": f"????????: {file.filename}"}, 400)
+
+    safe_name = os.path.basename(file.filename)
+    temp_name = f"api_{uuid.uuid4().hex[:10]}_{safe_name}"
+    upload_path = os.path.join(UPLOAD_DIR, temp_name)
+    file.save(upload_path)
+
+    try:
+        data = process_image_for_api(upload_path)
+    except Exception as exc:
+        return _cors_json({"ok": False, "error": f"????: {exc}"}, 500)
+
+    return _cors_json({"ok": True, **data})
+
+
+@app.route("/sim", methods=["GET"])
+def sim_page():
+    sim_path = os.path.join(APP_ROOT, "index.html")
+    if not os.path.exists(sim_path):
+        return "sim page not found", 404
+    return send_file(sim_path)
 
 
 @app.route("/history", methods=["GET"])
